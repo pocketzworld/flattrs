@@ -18,7 +18,7 @@ skip_covered = true
 
 [tool.cibuildwheel]
 # Free-threaded builds are skipped; Cython doesn't support them yet.
-build = "cp310-* cp311-* cp312-* cp313-*"
+build = "cp310-* cp311-* cp312-* cp313-* cp314-*"
 skip = "*t-*"
 manylinux-x86_64-image = "manylinux_2_28"
 manylinux-aarch64-image = "manylinux_2_28"

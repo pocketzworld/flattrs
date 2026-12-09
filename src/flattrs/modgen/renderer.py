@@ -2,10 +2,10 @@ from enum import Enum as PythonEnum
 from keyword import iskeyword
 from pathlib import Path
 from traceback import print_exception
+from types import MappingProxyType
 from typing import Final, Mapping, Sequence, Set, TypeAlias
 
 from attrs import define, evolve, field, frozen
-from immutables import Map
 from lark import ParseTree, Token, Tree
 from lark.visitors import Interpreter
 
@@ -18,6 +18,10 @@ Imports: TypeAlias = Mapping[str, Set[str]]
 UnresolvedImports: TypeAlias = Set[tuple[NamespacePrefix, ImportableName]]
 Script: TypeAlias = list[str]
 MISSING: Final = "$MISSING"
+
+
+def _freeze_imports(imports: Imports) -> Imports:
+    return MappingProxyType(dict(imports))
 
 
 @frozen
@@ -45,7 +49,7 @@ class Table:
 
     name: ImportableName
     field_defs: Sequence[Field] = field(converter=tuple)
-    imports: Imports = field(converter=Map)
+    imports: Imports = field(converter=_freeze_imports, hash=False)
     attrs: Sequence[Attribute] = field(converter=tuple)
     unresolved_imports: UnresolvedImports = field(converter=frozenset)
 
@@ -418,7 +422,7 @@ class FlatbufferInterpreter(Interpreter):
                     for c in child.children
                 )
         field_defs = [self.table_field(c) for c in tree.find_data("table_field")]
-        imports = Map()
+        imports: Imports = MappingProxyType({})
         urs = set()
         for _, _, _, _, field_imports, unresolved_imports, _ in field_defs:
             imports = merge_imports(imports, field_imports)
@@ -706,7 +710,7 @@ def merge_imports(a: Imports, b: Imports) -> Imports:
         res[k] = frozenset(res.get(k, frozenset()) | v)
     for k, v in b.items():
         res[k] = frozenset(res.get(k, frozenset()) | v)
-    return Map(res)
+    return MappingProxyType(res)
 
 
 def map_python_keywords(name: str) -> str:

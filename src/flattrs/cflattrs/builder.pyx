@@ -1,4 +1,4 @@
-#cython: language_level=3,
+#cython: language_level=3, boundscheck=False, wraparound=False, cdivision=True
 # Copyright 2014 Google Inc. All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -14,7 +14,15 @@
 # limitations under the License.
 from libc.string cimport memcmp, memcpy, memset
 from libc.stdint cimport uint8_t, uint16_t, uint32_t, uint64_t, int8_t, int16_t, int32_t, int64_t
-from cpython.mem cimport PyMem_Malloc, PyMem_Free
+from cpython.mem cimport PyMem_Malloc, PyMem_Free, PyMem_Realloc
+from cpython.ref cimport Py_INCREF, PyObject
+from cpython.tuple cimport PyTuple_New, PyTuple_SET_ITEM, PyTuple_GET_ITEM
+from cpython.dict cimport PyDict_GetItem
+from cpython.long cimport PyLong_FromVoidPtr
+from cpython.object cimport PyObject_GetAttr
+
+cdef extern from "Python.h":
+    const char* PyUnicode_AsUTF8AndSize(object unicode, Py_ssize_t* size) except NULL
 
 import struct
 
@@ -107,6 +115,23 @@ cpdef inline void writeInt64(int64_t n, unsigned char* buffer, Py_ssize_t head):
     buffer[head+2] = (n >> 16) & 0xFF
     buffer[head+1] = (n >> 8) & 0xFF
     buffer[head] = n & 0xFF
+
+
+cdef inline void w16(uint16_t n, unsigned char* buffer, Py_ssize_t head) noexcept nogil:
+    buffer[head+1] = (n >> 8) & 0xFF
+    buffer[head] = n & 0xFF
+
+
+cdef inline void w32(uint32_t n, unsigned char* buffer, Py_ssize_t head) noexcept nogil:
+    buffer[head+3] = (n >> 24) & 0xFF
+    buffer[head+2] = (n >> 16) & 0xFF
+    buffer[head+1] = (n >> 8) & 0xFF
+    buffer[head] = n & 0xFF
+
+
+cdef inline void w64(uint64_t n, unsigned char* buffer, Py_ssize_t head) noexcept nogil:
+    w32(<uint32_t>n, buffer, head)
+    w32(<uint32_t>(n >> 32), buffer, head + 4)
 
 
 cdef union double2bytes:
@@ -219,10 +244,16 @@ cdef class Builder(object):
     cdef Py_ssize_t head
     cdef Py_ssize_t minalign
     cdef int objectEnd
-    cdef StoredVtable* vtables
+    cdef StoredVtable* vtables[256]
     cdef bint nested
     cdef bint finished
     cdef Py_ssize_t vectorNumElems
+    cdef Py_ssize_t vtable_cap
+    cdef unsigned char* norm_buf
+    cdef Py_ssize_t norm_cap
+    cdef Py_ssize_t* ostack
+    cdef Py_ssize_t osp
+    cdef Py_ssize_t ocap
 
     def __init__(self, Py_ssize_t initialSize):
         """Initializes a Builder of size `initial_size`.
@@ -245,20 +276,34 @@ cdef class Builder(object):
         self.objectEnd = -1
         self.nested = False
         self.finished = False
-        self.vtables = NULL
+        memset(self.vtables, 0, sizeof(self.vtables))
         self.vectorNumElems = 0
+        self.vtable_cap = 0
+        self.norm_buf = NULL
+        self.norm_cap = 0
+        self.ostack = NULL
+        self.osp = 0
+        self.ocap = 0
 
     def __dealloc__(self):
         PyMem_Free(self.buffer)
+        PyMem_Free(self.norm_buf)
+        PyMem_Free(self.ostack)
         if self.current_vtable != NULL:
             PyMem_Free(self.current_vtable)
             self.current_vtable = NULL
             self.current_vtable_length = 0
-        while self.vtables is not NULL:
-            next = self.vtables.next
-            PyMem_Free(self.vtables.vtable)
-            PyMem_Free(self.vtables)
-            self.vtables = next
+        cdef StoredVtable* svt
+        cdef StoredVtable* nxt
+        cdef int bucket
+        for bucket in range(256):
+            svt = self.vtables[bucket]
+            while svt is not NULL:
+                nxt = svt.next
+                PyMem_Free(svt.vtable)
+                PyMem_Free(svt)
+                svt = nxt
+            self.vtables[bucket] = NULL
 
     def Output(self):
         """Return the portion of the buffer that has been used for writing data.
@@ -286,18 +331,26 @@ cdef class Builder(object):
     def StartObject(self, int numfields):
         """StartObject initializes bookkeeping for writing a new object."""
 
-        self.assertNotNested()
+        self._start_object(numfields)
 
-        if numfields > 0:
-            self.current_vtable = <Py_ssize_t*>PyMem_Malloc(sizeof(Py_ssize_t) * numfields)
-            if self.current_vtable is NULL:
+    cdef int _start_object(self, Py_ssize_t numfields) except -1:
+        cdef Py_ssize_t* grown
+        if self.nested:
+            raise IsNestedError()
+        if numfields > self.vtable_cap:
+            grown = <Py_ssize_t*>PyMem_Realloc(self.current_vtable, sizeof(Py_ssize_t) * numfields * 2)
+            if grown is NULL:
                 raise MemoryError()
+            self.current_vtable = grown
+            self.vtable_cap = numfields * 2
+        if numfields > 0:
             memset(self.current_vtable, 0, sizeof(Py_ssize_t) * numfields)
         self.current_vtable_length = numfields
-        self.objectEnd = self.Offset()
+        self.objectEnd = self.buffer_length - self.head
         self.nested = True
+        return 0
 
-    cdef Py_ssize_t WriteVtable(self):
+    cdef Py_ssize_t WriteVtable(self) except -1:
         """
         WriteVtable serializes the vtable for the current object, if needed.
 
@@ -340,7 +393,15 @@ cdef class Builder(object):
         # serialization occurs in last-first order:
         i = effective_vtable_length - 1
         cdef Py_ssize_t norm_vtable_length = sizeof(uint16_t) * effective_vtable_length
-        norm_vtable = <unsigned char*>PyMem_Malloc(norm_vtable_length)
+        cdef unsigned char* norm_vtable
+        cdef unsigned char* kept
+        if norm_vtable_length > self.norm_cap:
+            kept = <unsigned char*>PyMem_Realloc(self.norm_buf, norm_vtable_length * 2)
+            if kept is NULL:
+                raise MemoryError()
+            self.norm_buf = kept
+            self.norm_cap = norm_vtable_length * 2
+        norm_vtable = self.norm_buf
         while i >= 0:
             off = 0
             if self.current_vtable[i] != 0:
@@ -348,11 +409,15 @@ cdef class Builder(object):
                 # use 32bit number to ensure no overflow:
                 off = objectOffset - self.current_vtable[i]
 
-            writeUint16(off, norm_vtable, i*2)
+            w16(<uint16_t>off, norm_vtable, i*2)
             i -= 1
 
         # Check if this vtable has been seen already.
-        svt = self.vtables
+        cdef uint32_t h = 2166136261
+        for i in range(norm_vtable_length):
+            h = (h ^ norm_vtable[i]) * 16777619
+        h = (h ^ (h >> 16)) & 0xFF
+        svt = self.vtables[h]
         while svt is not NULL:
             if (svt.num_fields == effective_vtable_length and
                 memcmp(norm_vtable, svt.vtable, norm_vtable_length) == 0):
@@ -360,10 +425,7 @@ cdef class Builder(object):
             svt = svt.next
 
         if svt is not NULL:
-            PyMem_Free(self.current_vtable)
-            self.current_vtable = NULL
             self.current_vtable_length = 0
-            PyMem_Free(norm_vtable)
             objectStart = self.buffer_length - objectOffset
             self.head = objectStart
 
@@ -371,7 +433,7 @@ cdef class Builder(object):
             # already-allocated SOffsetT at the beginning of this object.
             # The cached vtable contains its offset from the end of the buffer.
             vtable_offset = svt.offset
-            writeInt32(vtable_offset - objectOffset, self.buffer, objectStart)
+            w32(<uint32_t><int32_t>(vtable_offset - objectOffset), self.buffer, objectStart)
             return self.Offset()
 
         i = effective_vtable_length - 1
@@ -398,19 +460,21 @@ cdef class Builder(object):
         # Next, write the offset to the new vtable in the
         # already-allocated SOffsetT at the beginning of this object:
         objectStart = self.buffer_length - objectOffset
-        writeUint32(self.Offset() - objectOffset, self.buffer, objectStart)
+        w32(<uint32_t>(self.Offset() - objectOffset), self.buffer, objectStart)
 
         # Finally, store this vtable in memory for future
         # deduplication:
         svt = <StoredVtable*>PyMem_Malloc(sizeof(StoredVtable))
+        kept = <unsigned char*>PyMem_Malloc(norm_vtable_length if norm_vtable_length > 0 else 1)
+        if svt is NULL or kept is NULL:
+            raise MemoryError()
+        memcpy(kept, norm_vtable, norm_vtable_length)
         svt.num_fields = effective_vtable_length
-        svt.vtable = norm_vtable
-        svt.next = self.vtables
+        svt.vtable = kept
+        svt.next = self.vtables[h]
         svt.offset = self.Offset()
-        self.vtables = svt
+        self.vtables[h] = svt
 
-        PyMem_Free(self.current_vtable)
-        self.current_vtable = NULL
         self.current_vtable_length = 0
         return objectOffset
 
@@ -420,7 +484,7 @@ cdef class Builder(object):
         self.nested = False
         return self.WriteVtable()
 
-    cdef void growByteBuffer(self):
+    cdef int growByteBuffer(self) except -1:
         """Doubles the size of the byteslice, and copies the old data towards
            the end of the new buffer (since we build the buffer backwards)."""
         cdef Py_ssize_t newSize
@@ -431,24 +495,26 @@ cdef class Builder(object):
         newSize = min(self.buffer_length * 2, MAX_BUFFER_SIZE)
         if newSize == 0:
             newSize = 1
-        buffer_2 = <unsigned char *>PyMem_Malloc(sizeof(unsigned char) * newSize)
+        cdef unsigned char* buffer_2 = <unsigned char *>PyMem_Malloc(sizeof(unsigned char) * newSize)
+        if buffer_2 is NULL:
+            raise MemoryError()
         memset(buffer_2, 0, sizeof(unsigned char) * newSize)
         memcpy(&buffer_2[newSize-self.buffer_length], self.buffer, self.buffer_length)
         self.buffer_length = newSize
         PyMem_Free(self.buffer)
         self.buffer = buffer_2
+        return 0
 
-    cdef Py_ssize_t Offset(self):
+    cdef inline Py_ssize_t Offset(self) noexcept:
         """Offset relative to the end of the buffer."""
         return self.buffer_length - self.head
 
-    cdef Pad(self, Py_ssize_t n):
+    cdef inline void Pad(self, Py_ssize_t n) noexcept:
         """Pad places zeros at the current offset."""
-        cdef int i
-        for i in range(n):
-            self.Place(0, &Fb_uint8_t)
+        self.head -= n
+        memset(self.buffer + self.head, 0, n)
 
-    cdef void Prep(self, Py_ssize_t size, Py_ssize_t additionalBytes):
+    cdef inline int Prep(self, Py_ssize_t size, Py_ssize_t additionalBytes) except -1:
         """
         Prep prepares to write an element of `size` after `additional_bytes`
         have been written, e.g. if you write a string, you need to align
@@ -472,9 +538,11 @@ cdef class Builder(object):
             self.growByteBuffer()
             updated_head = self.head + self.buffer_length - oldBufSize
             self.head = updated_head
-        self.Pad(alignSize)
+        if alignSize:
+            self.Pad(alignSize)
+        return 0
 
-    cdef void PrependSOffsetTRelative(self, int off):
+    cdef int PrependSOffsetTRelative(self, int off) except -1:
         """
         PrependSOffsetTRelative prepends an SOffsetT, relative to where it
         will be written.
@@ -487,19 +555,24 @@ cdef class Builder(object):
             raise OffsetArithmeticError(msg)
         off2 = self.Offset() - off + Fb_int32_t.bytewidth
         self.PlaceSOffsetT(off2)
+        return 0
 
     cpdef void PrependUOffsetTRelative(self, Py_ssize_t off):
         """Prepends an unsigned offset into vector data, relative to where it
         will be written.
         """
 
+        self._prepend_uoffset(off)
+
+    cdef inline int _prepend_uoffset(self, Py_ssize_t off) except -1:
         # Ensure alignment is already done:
-        self.Prep(Fb_uint32_t.bytewidth, 0)
+        self.Prep(4, 0)
         if not (off <= self.Offset()):
             msg = "flatbuffers: Offset arithmetic error."
             raise OffsetArithmeticError(msg)
-        off2 = self.Offset() - off + Fb_uint32_t.bytewidth
-        self.PlaceUOffsetT(off2)
+        self.head -= 4
+        w32(<uint32_t>(self.buffer_length - self.head - off), self.buffer, self.head)
+        return 0
 
     def StartVector(self, int elemSize, Py_ssize_t numElems, Py_ssize_t alignment):
         """
@@ -510,12 +583,81 @@ cdef class Builder(object):
           - <T: data>+, where T is the type of elements of this vector.
         """
 
-        self.assertNotNested()
+        self._start_vector(elemSize, numElems, alignment)
+        return self.Offset()
+
+    cdef inline int _start_vector(self, Py_ssize_t elemSize, Py_ssize_t numElems, Py_ssize_t alignment) except -1:
+        if self.nested:
+            raise IsNestedError()
         self.nested = True
         self.vectorNumElems = numElems
-        self.Prep(Fb_uint32_t.bytewidth, elemSize*numElems)
+        self.Prep(4, elemSize*numElems)
         self.Prep(alignment, elemSize*numElems)  # In case alignment > int.
-        return self.Offset()
+        return 0
+
+    cdef inline Py_ssize_t _end_vector(self) except -1:
+        if not self.nested:
+            raise IsNotNestedError()
+        self.nested = False
+        self.head -= 4
+        w32(<uint32_t>self.vectorNumElems, self.buffer, self.head)
+        return self.buffer_length - self.head
+
+    cdef inline Py_ssize_t _create_string(self, str s) except -1:
+        cdef Py_ssize_t l
+        cdef const char* data
+        if self.nested:
+            raise IsNestedError()
+        self.nested = True
+        data = PyUnicode_AsUTF8AndSize(s, &l)
+        self.Prep(4, l + 1)
+        self.head -= 1
+        self.buffer[self.head] = 0
+        self.head -= l
+        memcpy(<void*>&self.buffer[self.head], data, l)
+        self.vectorNumElems = l
+        return self._end_vector()
+
+    cdef inline Py_ssize_t _create_bytes(self, bytes x) except -1:
+        cdef Py_ssize_t l = len(x)
+        cdef char* data = x
+        if self.nested:
+            raise IsNestedError()
+        self.nested = True
+        self.Prep(4, l)
+        self.head -= l
+        memcpy(<void*>&self.buffer[self.head], data, l)
+        self.vectorNumElems = l
+        return self._end_vector()
+
+    cdef inline int _opush(self, Py_ssize_t off) except -1:
+        cdef Py_ssize_t* grown
+        if self.osp == self.ocap:
+            grown = <Py_ssize_t*>PyMem_Realloc(self.ostack, sizeof(Py_ssize_t) * (self.ocap * 2 + 64))
+            if grown is NULL:
+                raise MemoryError()
+            self.ostack = grown
+            self.ocap = self.ocap * 2 + 64
+        self.ostack[self.osp] = off
+        self.osp += 1
+        return 0
+
+    cdef inline int _slot(self, Py_ssize_t slotnum) except -1:
+        if slotnum >= self.current_vtable_length:
+            raise IndexError()
+        self.current_vtable[slotnum] = self.buffer_length - self.head
+        return 0
+
+    cdef inline void _place(self, uint64_t x, int w) noexcept:
+        self.head -= w
+        if w == 4:
+            w32(<uint32_t>x, self.buffer, self.head)
+        elif w == 1:
+            self.buffer[self.head] = x & 0xFF
+        elif w == 8:
+            w64(x, self.buffer, self.head)
+        else:
+            w16(<uint16_t>x, self.buffer, self.head)
 
     cpdef Py_ssize_t EndVector(self):
         """EndVector writes data necessary to finish vector construction."""
@@ -571,15 +713,16 @@ cdef class Builder(object):
 
         return self.EndVector()
 
-    cdef void assertNested(self) except *:
+    cdef inline int assertNested(self) except -1:
         """
         Check that we are in the process of building an object.
         """
 
         if not self.nested:
             raise IsNotNestedError()
+        return 0
 
-    cdef void assertNotNested(self) except *:
+    cdef inline int assertNotNested(self) except -1:
         """
         Check that no other objects are being built while making this
         object. If not, raise an exception.
@@ -587,6 +730,7 @@ cdef class Builder(object):
 
         if self.nested:
             raise IsNestedError()
+        return 0
 
     cdef void assertStructIsInline(self, Py_ssize_t obj) except *:
         """
@@ -600,7 +744,7 @@ cdef class Builder(object):
                    "is different from the current Offset of the Builder.")
             raise StructIsNotInlineError(msg)
 
-    cdef void Slot(self, Py_ssize_t slotnum) except *:
+    cdef inline int Slot(self, Py_ssize_t slotnum) except -1:
         """
         Slot sets the vtable key `voffset` to the current location in the
         buffer.
@@ -610,6 +754,7 @@ cdef class Builder(object):
         if slotnum >= self.current_vtable_length:
             raise IndexError()
         self.current_vtable[slotnum] = self.Offset()
+        return 0
 
     cdef Py_ssize_t __Finish(self, Py_ssize_t rootTable, bint sizePrefix):
         """Finish finalizes a buffer, pointing to the given `rootTable`."""
@@ -638,14 +783,16 @@ cdef class Builder(object):
         """
         return self.__Finish(rootTable, True)
 
-    cdef void Prepend(self, FlatbufferType* type, int64_t off):
+    cdef inline int Prepend(self, FlatbufferType* type, int64_t off) except -1:
         self.Prep(type.bytewidth, 0)
         self.Place(off, type)
+        return 0
 
-    cdef void PrependSlot(self, FlatbufferType* type, Py_ssize_t o, int64_t x, int64_t d):
+    cdef inline int PrependSlot(self, FlatbufferType* type, Py_ssize_t o, int64_t x, int64_t d) except -1:
         if x != d:
             self.Prepend(type, x)
             self.Slot(o)
+        return 0
 
     def PrependBoolSlot(self, Py_ssize_t o, bint x, bint d):
         self.PrependSlot(&Fb_bool_t, o, x, d)
@@ -800,55 +947,298 @@ cdef class Builder(object):
         self.head = self.head - Fb_float64_t.bytewidth
         writeFloat64(x, self.buffer, self.head)
 
-    cdef void PrependVOffsetT(self, uint16_t x):
-        self.Prepend(&Fb_uint16_t, x)
+    cdef inline int PrependVOffsetT(self, uint16_t x) except -1:
+        self.Prep(2, 0)
+        self.head -= 2
+        w16(x, self.buffer, self.head)
+        return 0
 
-    cdef void Place(self, uint64_t x, FlatbufferType *fb_type):
+    cdef inline void Place(self, uint64_t x, FlatbufferType *fb_type) noexcept:
         """
         Place prepends a value specified by `flags` to the Builder,
         without checking for available space.
         """
-        self.head = self.head - fb_type.bytewidth
-        #Write(flags.packer_type, self.Bytes, self.head, x)
-
         if fb_type == &Fb_bool_t:
-            writeBool(x, self.buffer, self.head)
-        elif fb_type == &Fb_uint8_t:
-            writeUint8(x, self.buffer, self.head)
-        elif fb_type == &Fb_uint16_t:
-            writeUint16(x, self.buffer, self.head)
-        elif fb_type == &Fb_uint32_t:
-            writeUint32(x, self.buffer, self.head)
-        elif fb_type == &Fb_uint64_t:
-            writeUint64(x, self.buffer, self.head)
-        elif fb_type == &Fb_int8_t:
-            writeInt8(x, self.buffer, self.head)
-        elif fb_type == &Fb_int16_t:
-            writeInt16(x, self.buffer, self.head)
-        elif fb_type == &Fb_int32_t:
-            writeInt32(x, self.buffer, self.head)
-        elif fb_type == &Fb_int64_t:
-            writeInt64(x, self.buffer, self.head)
+            self.head -= 1
+            self.buffer[self.head] = 1 if x else 0
+        else:
+            self._place(x, fb_type.bytewidth)
 
-    cdef void PlaceVOffsetT(self, uint16_t x):
+    cdef inline void PlaceVOffsetT(self, uint16_t x) noexcept:
         """PlaceVOffsetT prepends a VOffsetT to the Builder, without checking
         for space.
         """
         self.head = self.head - Fb_uint16_t.bytewidth
-        writeUint16(x, self.buffer, self.head)
+        w16(x, self.buffer, self.head)
 
-    cdef void PlaceSOffsetT(self, int32_t x):
+    cdef inline void PlaceSOffsetT(self, int32_t x) noexcept:
         """PlaceSOffsetT prepends a SOffsetT to the Builder, without checking
         for space.
         """
         self.head = self.head - Fb_int32_t.bytewidth
-        #Write(soffset, self.Bytes, self.head, x)
-        writeInt32(x, self.buffer, self.head)
+        w32(<uint32_t>x, self.buffer, self.head)
 
-    cdef void PlaceUOffsetT(self, uint32_t x):
+    cdef inline void PlaceUOffsetT(self, uint32_t x) noexcept:
         """PlaceUOffsetT prepends a UOffsetT to the Builder, without checking
         for space.
         """
         self.head = self.head - Fb_uint32_t.bytewidth
-        #Write(uoffset, self.Bytes, self.head, x)
-        writeUint32(x, self.buffer, self.head)
+        w32(x, self.buffer, self.head)
+
+
+# ---------------------------------------------------------------------------
+# Plan-driven writer: serializes an attrs instance without generated Python.
+# ---------------------------------------------------------------------------
+
+cpdef enum:
+    W_STRING = 0
+    W_BYTES = 1
+    W_LIST_STRINGS = 2
+    W_LIST_SCALARS = 3
+    W_LIST_TABLES = 4
+    W_TABLE = 5
+    W_UNION = 6
+    W_INLINE = 7
+
+include "scalars.pxi"
+
+
+cdef class WField:
+    cdef object name
+    cdef int kind
+    cdef int stype
+    cdef int width
+    cdef Py_ssize_t slot
+    cdef Py_ssize_t idx
+    cdef bint optional
+    cdef int64_t di
+    cdef double dd
+    cdef object aux
+    cdef object aux2
+
+    def __init__(self, str name, int kind, Py_ssize_t slot, int stype=0, bint optional=False, default=None, aux=None, aux2=None):
+        self.name = name
+        self.kind = kind
+        self.slot = slot
+        self.stype = stype
+        self.width = WIDTHS[stype]
+        self.optional = optional
+        self.aux = aux
+        self.aux2 = aux2
+        self.di = 0
+        self.dd = 0.0
+        if kind == W_INLINE:
+            if stype == S_F32:
+                self.dd = <float>float(default)
+            elif stype == S_F64:
+                self.dd = float(default)
+            elif stype == S_BOOL:
+                self.di = 1 if default else 0
+            elif stype == S_U64:
+                self.di = <int64_t><uint64_t>int(default)
+            else:
+                self.di = int(default)
+
+
+cdef class WPlan:
+    cdef list fields    # In pre-object order.
+    cdef list order2    # In slot-writing order.
+    cdef Py_ssize_t n
+    cdef Py_ssize_t num_slots
+
+    def __init__(self, list fields, list order2, Py_ssize_t num_slots):
+        cdef Py_ssize_t i
+        self.fields = fields
+        self.order2 = order2
+        self.n = len(fields)
+        self.num_slots = num_slots
+        for i in range(self.n):
+            (<WField>fields[i]).idx = i
+
+    def dumps(self, model, Builder builder=None):
+        cdef Py_ssize_t off
+        if builder is None:
+            builder = Builder(10000)
+        builder.osp = 0
+        off = write_table(builder, self, model, {}, {})
+        builder.__Finish(off, False)
+        return builder.Output()
+
+
+cdef inline Py_ssize_t str_offset(Builder bld, object v, dict strs) except -1:
+    cdef PyObject* hit = PyDict_GetItem(strs, v)
+    cdef Py_ssize_t off
+    if hit is not NULL:
+        return <object>hit
+    off = bld._create_string(v)
+    strs[v] = off
+    return off
+
+
+cdef inline int prepend_elem(Builder bld, int stype, int w, object v) except -1:
+    cdef uint64_t x
+    bld.Prep(w, 0)
+    if stype == S_F32:
+        bld.head -= 4
+        writeFloat32(<float>v, bld.buffer, bld.head)
+    elif stype == S_F64:
+        bld.head -= 8
+        writeFloat64(<double>v, bld.buffer, bld.head)
+    elif stype == S_BOOL:
+        bld.head -= 1
+        bld.buffer[bld.head] = 1 if <int64_t>v else 0
+    else:
+        if stype == S_U64:
+            x = <uint64_t>v
+        elif stype == S_U32:
+            x = <uint32_t>v
+        else:
+            x = <uint64_t><int64_t>v
+        bld._place(x, w)
+    return 0
+
+
+cdef inline int slot_scalar(Builder bld, WField f, object v) except -1:
+    cdef int st = f.stype
+    cdef int64_t x
+    cdef float xf
+    cdef double xd
+    if st == S_F32:
+        xf = <float>v
+        if xf != <float>f.dd:
+            bld.Prep(4, 0)
+            bld.head -= 4
+            writeFloat32(xf, bld.buffer, bld.head)
+            bld._slot(f.slot)
+        return 0
+    if st == S_F64:
+        xd = <double>v
+        if xd != f.dd:
+            bld.Prep(8, 0)
+            bld.head -= 8
+            writeFloat64(xd, bld.buffer, bld.head)
+            bld._slot(f.slot)
+        return 0
+    if st == S_I32:
+        x = <int32_t>v
+    elif st == S_BOOL:
+        x = 1 if v else 0
+    elif st == S_U8:
+        x = <uint8_t>v
+    elif st == S_U16:
+        x = <uint16_t>v
+    elif st == S_U32:
+        x = <uint32_t>v
+    elif st == S_U64:
+        x = <int64_t><uint64_t>v
+    elif st == S_I8:
+        x = <int8_t>v
+    elif st == S_I16:
+        x = <int16_t>v
+    else:
+        x = <int64_t>v
+    if x != f.di:
+        bld.Prep(f.width, 0)
+        bld._place(<uint64_t>x, f.width)
+        bld._slot(f.slot)
+    return 0
+
+
+cdef Py_ssize_t write_table(Builder bld, WPlan plan, object obj, dict strs, dict nodes) except -1:
+    cdef Py_ssize_t stack_offs[48]
+    cdef Py_ssize_t* offs = stack_offs
+    cdef Py_ssize_t res
+    if plan.n <= 48:
+        return write_table_impl(bld, plan, obj, strs, nodes, offs)
+    offs = <Py_ssize_t*>PyMem_Malloc(sizeof(Py_ssize_t) * plan.n)
+    if offs is NULL:
+        raise MemoryError()
+    try:
+        return write_table_impl(bld, plan, obj, strs, nodes, offs)
+    finally:
+        PyMem_Free(offs)
+
+
+cdef Py_ssize_t write_table_impl(Builder bld, WPlan plan, object obj, dict strs, dict nodes, Py_ssize_t* offs) except -1:
+    cdef Py_ssize_t n = plan.n, i, j, cnt, base, off
+    cdef WField f
+    cdef object v, e, key
+    cdef list seq
+    cdef int kind
+    cdef PyObject* hit
+    cdef uint8_t ix
+    cdef tuple vals = PyTuple_New(n)
+
+    for i in range(n):
+        f = <WField>plan.fields[i]
+        v = PyObject_GetAttr(obj, f.name)
+        Py_INCREF(v)
+        PyTuple_SET_ITEM(vals, i, v)
+        kind = f.kind
+        if kind == W_INLINE:
+            continue
+        if v is None:
+            if f.optional:
+                continue
+            if kind == W_UNION:
+                raise KeyError(type(None))
+            raise TypeError(f"flattrs: {f.name} must not be None")
+        if kind == W_STRING:
+            offs[i] = str_offset(bld, v, strs)
+        elif kind == W_TABLE:
+            offs[i] = write_table(bld, <WPlan>f.aux, v, strs, nodes)
+        elif kind == W_UNION:
+            offs[i] = write_table(bld, <WPlan>(<dict>f.aux)[type(v)], v, strs, nodes)
+        elif kind == W_BYTES:
+            key = PyLong_FromVoidPtr(<void*>v)
+            hit = PyDict_GetItem(nodes, key)
+            if hit is NULL:
+                off = bld._create_bytes(v)
+                nodes[key] = off
+            else:
+                off = <object>hit
+            offs[i] = off
+        else:
+            seq = v if type(v) is list else list(v)
+            cnt = len(seq)
+            if kind == W_LIST_SCALARS:
+                bld._start_vector(f.width, cnt, f.width)
+                for j in range(cnt - 1, -1, -1):
+                    prepend_elem(bld, f.stype, f.width, seq[j])
+            else:
+                base = bld.osp
+                if kind == W_LIST_TABLES:
+                    for e in seq:
+                        bld._opush(write_table(bld, <WPlan>f.aux, e, strs, nodes))
+                else:
+                    for e in seq:
+                        bld._opush(str_offset(bld, e, strs))
+                bld._start_vector(4, cnt, 4)
+                for j in range(cnt - 1, -1, -1):
+                    bld._prepend_uoffset(bld.ostack[base + j])
+                bld.osp = base
+            offs[i] = bld._end_vector()
+
+    bld._start_object(plan.num_slots)
+    for i in range(n):
+        f = <WField>plan.order2[i]
+        v = <object>PyTuple_GET_ITEM(vals, f.idx)
+        kind = f.kind
+        if kind == W_INLINE:
+            slot_scalar(bld, f, v)
+        elif kind == W_UNION:
+            ix = <uint8_t>(<dict>f.aux2)[type(v)]
+            if ix != 0:
+                bld.Prep(1, 0)
+                bld._place(ix, 1)
+                bld._slot(f.slot)
+            if v is not None:
+                bld._prepend_uoffset(offs[f.idx])
+                bld._slot(f.slot + 1)
+        elif v is not None:
+            bld._prepend_uoffset(offs[f.idx])
+            bld._slot(f.slot)
+    if not bld.nested:
+        raise IsNotNestedError()
+    bld.nested = False
+    return bld.WriteVtable()
