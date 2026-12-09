@@ -36,6 +36,16 @@ try:
 except ImportError:  # NOQA
     from flatbuffers.builder import Builder
 
+try:
+    from .cflattrs import builder as _writer
+except ImportError:  # NOQA
+    _writer = None
+
+try:
+    from .cflattrs import reader as _reader
+except ImportError:  # NOQA
+    _reader = None
+
 T = TypeVar("T", bound=AttrsInstance)
 AddToBuilder: TypeAlias = Callable[[T, Builder, dict[int, int], dict[int, int]], int]
 start_struct: Final = struct.Struct("<I")
@@ -61,6 +71,16 @@ class Converter:
         lambda self: cache(lambda cls: self.make_loads(cls)), takes_self=True
     )
 
+    _plan_cache: Callable = Factory(
+        lambda self: cache(lambda cls: _make_plan(analyze(cls), self._plan_cache)),
+        takes_self=True,
+    )
+
+    _wplan_cache: Callable = Factory(
+        lambda self: cache(lambda cls: _make_wplan(analyze(cls), self._wplan_cache)),
+        takes_self=True,
+    )
+
     def loads(self, payload: bytes, cl: type[T]) -> T:
         return self._loads_cache(cl)(payload)
 
@@ -73,6 +93,9 @@ class Converter:
 
     def make_loads(self, cl: type[T]) -> Callable[[bytes], T]:
         """Prepare a loading function for a model in advance."""
+        if _reader is not None:
+            return self._plan_cache(cl).loads
+
         from_fb = self._from_fb_cache(cl)
 
         def loads(
@@ -85,6 +108,9 @@ class Converter:
 
     def make_dumps(self, cl: type[T]) -> Callable[[T, Builder | None], bytes]:
         """Prepare a dumping function for a model in advance."""
+
+        if _writer is not None:
+            return self._wplan_cache(cl).dumps
 
         fb_cl = analyze(cl)
 
@@ -322,6 +348,149 @@ def _make_add_to_builder_fn(
     )
 
     return globs["__fb_add_to_builder__"]
+
+
+def _make_wplan(cl: FlatbufferTable, plan_factory: Callable[[type], Any]) -> Any:
+    """Build a plan for the compiled writer."""
+    W = _writer
+    codes = W.SCALAR_CODES
+    F = W.WField
+    strings = [F(n, W.W_STRING, slot, optional=o) for n, slot, o in cl.strings]
+    byte_fields = [F(n, W.W_BYTES, slot, optional=o) for n, slot, o in cl.byte_fields]
+    lists_of_strings = [
+        F(n, W.W_LIST_STRINGS, slot, optional=o) for n, slot, o in cl.lists_of_strings
+    ]
+    lists_of_scalars = [
+        F(n, W.W_LIST_SCALARS, slot, codes[fb_type], optional=o)
+        for n, slot, _, fb_type, o in cl.lists_of_scalars + cl.lists_of_enums
+    ]
+    lists_of_tables = [
+        F(n, W.W_LIST_TABLES, slot, optional=o, aux=plan_factory(t))
+        for n, t, slot, o in cl.lists_of_tables
+    ]
+    tables = [
+        F(n, W.W_TABLE, slot, optional=o, aux=plan_factory(t))
+        for n, t, slot, o in cl.tables
+    ]
+    unions = []
+    for n, union_types, union_mapping, slot in cl.unions:
+        hooks = {}
+        for t in union_types:
+            if t is NoneType:
+                continue
+            annot_and_base = get_annotation_and_base(t, UnionVal)
+            base = annot_and_base[1] if annot_and_base is not None else t
+            hooks[base] = plan_factory(base)
+        type_ixs = {t: ix for ix, t in union_mapping.items() if t is not NoneType}
+        if NoneType in union_types:
+            type_ixs[NoneType] = 0
+        unions.append(
+            F(
+                n,
+                W.W_UNION,
+                slot,
+                optional=NoneType in union_types,
+                aux=hooks,
+                aux2=type_ixs,
+            )
+        )
+    inlines = [
+        F(
+            n,
+            W.W_INLINE,
+            slot,
+            codes[fb_type],
+            default=(
+                SCALAR_TYPE_TO_PYTHON[fb_type]() if default is NOTHING else default
+            ),
+        )
+        for n, fb_type, slot, default in cl.inlines + cl.enums
+    ]
+    phase1 = (
+        strings
+        + byte_fields
+        + lists_of_strings
+        + lists_of_scalars
+        + lists_of_tables
+        + tables
+        + unions
+        + inlines
+    )
+    phase2 = (
+        strings
+        + byte_fields
+        + lists_of_strings
+        + tables
+        + lists_of_tables
+        + lists_of_scalars
+        + inlines
+        + unions
+    )
+    return W.WPlan(phase1, phase2, cl.num_slots)
+
+
+def _make_plan(cl: FlatbufferTable, plan_factory: Callable[[type], Any]) -> Any:
+    """Build a plan for the compiled reader."""
+    R = _reader
+    codes = R.SCALAR_CODES
+    by_name: dict[str, Any] = {}
+    for name, slot, optional in cl.strings:
+        by_name[name] = R.Field(name, R.K_STRING, slot, optional=optional)
+    for name, slot, optional in cl.byte_fields:
+        by_name[name] = R.Field(name, R.K_BYTES, slot, optional=optional)
+    for name, fb_type, slot, default in cl.inlines:
+        if default is NOTHING:
+            default = SCALAR_TYPE_TO_PYTHON[fb_type]()
+        by_name[name] = R.Field(name, R.K_SCALAR, slot, codes[fb_type], default=default)
+    attrs_fields = {f.name: f for f in fields(cl.cl)}
+    for name, fb_type, slot, default in cl.enums:
+        enum_type = attrs_fields[name].type
+        by_name[name] = R.Field(
+            name,
+            R.K_ENUM,
+            slot,
+            codes[fb_type],
+            default=enum_type(default),
+            aux=dict(enum_type._value2member_map_),
+            pytype=enum_type,
+        )
+    for name, type, slot, optional in cl.tables:
+        by_name[name] = R.Field(
+            name, R.K_TABLE, slot, optional=optional, aux=plan_factory(type)
+        )
+    for name, type, slot, optional in cl.lists_of_tables:
+        by_name[name] = R.Field(
+            name, R.K_LIST_TABLES, slot, optional=optional, aux=plan_factory(type)
+        )
+    for name, slot, optional in cl.lists_of_strings:
+        by_name[name] = R.Field(name, R.K_LIST_STRINGS, slot, optional=optional)
+    for name, slot, _, fb_type, optional in cl.lists_of_scalars:
+        by_name[name] = R.Field(
+            name, R.K_LIST_SCALARS, slot, codes[fb_type], optional=optional
+        )
+    for name, slot, enum_type, fb_type, optional in cl.lists_of_enums:
+        by_name[name] = R.Field(
+            name,
+            R.K_LIST_ENUMS,
+            slot,
+            codes[fb_type],
+            optional=optional,
+            aux=dict(enum_type._value2member_map_),
+            pytype=enum_type,
+        )
+    for name, union_types, union_mapping, slot in cl.unions:
+        by_name[name] = R.Field(
+            name,
+            R.K_UNION,
+            slot,
+            optional=NoneType in union_types,
+            aux={
+                ix: plan_factory(t)
+                for ix, t in union_mapping.items()
+                if t is not NoneType
+            },
+        )
+    return R.TablePlan(cl.cl, [by_name[f.name] for f in fields(cl.cl)])
 
 
 def make_from_fb_fn(

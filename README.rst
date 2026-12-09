@@ -4,6 +4,16 @@
 Changelog:
 ----------
 
+26.2.0 (2026-12-09)
+~~~~~~~~~~~~~~~~~~~
+* Add Python 3.14 support.
+* Drop the ``immutables`` dependency, which has no Python 3.14 wheels.
+* Loading is done by a new compiled reader, and is about 20x faster.
+* Dumping is done by a new compiled writer, and is 2-3.5x faster. The bytes produced are unchanged.
+* Malformed payloads raise ``ValueError`` when loaded, and every read is bounds-checked.
+* A payload missing a required string or table raises ``ValueError`` when loaded, instead of producing garbage.
+  A missing required list loads as an empty list.
+
 26.1.1 (2026-08-21)
 ~~~~~~~~~~~~~~~~~~~
 * Add ARM64 (``aarch64``) wheels.

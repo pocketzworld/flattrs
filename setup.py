@@ -13,13 +13,12 @@ setup(
     name="flattrs",
     long_description="Flatbuffers support for Python",
     long_description_content_type="text/x-rst",
-    version="26.1.1",
+    version="26.2.0",
     install_requires=[
         "attrs >= 23.1.0",
         "flatbuffers==23.1.4",
         "click",
         "lark >= 1.1.5",
-        "immutables",
     ],
     packages=find_packages(where="src"),
     package_dir={"": "src"},
@@ -34,11 +33,11 @@ setup(
             "cattrs",
             "nox",
             "numpy",
-            "black==23.1.0",
+            "black==25.1.0",
             "isort",
         ]
     },
-    package_data={"": ["*.pxd", "*.pyx", "py.typed"]},
+    package_data={"": ["*.pxd", "*.pxi", "*.pyx", "py.typed"]},
     license="MIT license",
     entry_points={"console_scripts": ["flattrs=flattrs.modgen.__main__:main"]},
 )
