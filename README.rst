@@ -4,7 +4,7 @@
 Changelog:
 ----------
 
-26.1.2 (2026-12-09)
+26.2.0 (2026-12-09)
 ~~~~~~~~~~~~~~~~~~~
 * Add Python 3.14 support.
 * Drop the ``immutables`` dependency, which has no Python 3.14 wheels.
